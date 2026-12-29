@@ -71,21 +71,25 @@ export class InkwellSyncView extends ItemView {
     root.empty()
     root.addClass('inkwell-sync-view')
 
-    const brandMark = el('div', 'inkwell-brand-mark is-sm')
-    brandMark.append(el('span', 'inkwell-brand-drop'))
-
-    // ---------- hero / status card ----------
-    const card = el('div', 'inkwell-card inkwell-hero')
-    const head = el('div', 'inkwell-brand-row')
-    const brandText = el('div', 'inkwell-brand-text')
-    const eyebrow = el('div', 'inkwell-eyebrow', 'INKWELL SYNC')
+    const header = el('div', 'inkwell-header')
+    const headText = el('div', 'inkwell-head-text')
     const title = el('div', 'inkwell-title', 'Inkwell 同步')
-    brandText.append(eyebrow, title)
-    const pill = el('div', 'inkwell-status-pill')
+    const statusRow = el('div', 'inkwell-status-row')
     const dot = el('span', 'inkwell-dot')
+    const pill = el('span', 'inkwell-status-pill')
     const pillText = el('span', '', '待同步')
-    pill.append(dot, pillText)
-    head.append(brandMark, brandText, pill)
+    pill.append(pillText)
+    statusRow.append(dot, pill)
+    headText.append(title, statusRow)
+
+    const headerActions = el('div', 'inkwell-header-actions')
+    const btnTasks = btn('任务', 'inkwell-btn inkwell-btn-ghost inkwell-btn-xs')
+    btnTasks.title = '打开 Inkwell 任务面板'
+    const btnSync = btn('同步', 'inkwell-btn inkwell-btn-primary inkwell-btn-xs inkwell-sync-glyph')
+    btnSync.title = '立即同步'
+    headerActions.append(btnTasks, btnSync)
+    header.append(headText, headerActions)
+
     const statusLine = el('div', 'inkwell-status-line')
     const meta = el('div', 'inkwell-meta')
     const metaStats = el('div', 'inkwell-meta-stats')
@@ -102,7 +106,6 @@ export class InkwellSyncView extends ItemView {
     const statMedia = mkStat('', '附件')
     const metaNote = el('div', 'inkwell-meta-note')
     meta.append(metaStats, metaNote)
-    card.append(head, statusLine)
 
     // progress
     const progressWrap = el('div', 'inkwell-progress')
@@ -112,38 +115,30 @@ export class InkwellSyncView extends ItemView {
     const bar = el('div', 'inkwell-progress-bar')
     track.append(bar)
     progressWrap.append(progressLabel, track)
-    card.append(progressWrap, meta)
-
-    // buttons
-    const actions = el('div', 'inkwell-actions')
-    const btnSync = btn('立即同步', 'inkwell-btn inkwell-btn-primary inkwell-sync-glyph')
-    const btnUpload = btn('上传本地未同步笔记', 'inkwell-btn')
-    const btnTasks = btn('查看任务', 'inkwell-btn inkwell-btn-soft')
-    actions.append(btnSync, btnUpload, btnTasks)
 
     // ---------- recently changed files ----------
-    const recentCard = el('div', 'inkwell-card')
+    const recentCard = el('div', 'inkwell-card inkwell-section')
     const recentHead = el('div', 'inkwell-section-head')
-    const recentTitle = el('div', 'inkwell-section-title', '最近变更的文件')
+    const recentTitle = el('div', 'inkwell-section-title', '最近变更')
     const recentHint = el('div', 'inkwell-section-hint', '点击打开')
     recentHead.append(recentTitle, recentHint)
     const recentBox = el('div', 'inkwell-recent-list')
     recentCard.append(recentHead, recentBox)
 
     // ---------- version history ----------
-    const verCard = el('div', 'inkwell-card')
+    const verCard = el('div', 'inkwell-card inkwell-section')
     const verHead = el('div', 'inkwell-section-head')
     const verTitle = el('div', 'inkwell-section-title', '版本历史')
     const verActions = el('div', 'inkwell-section-actions')
     const verRefresh = btn('刷新', 'inkwell-btn inkwell-btn-ghost inkwell-btn-xs')
-    const verNamed = btn('保存命名版本', 'inkwell-btn inkwell-btn-soft inkwell-btn-xs')
+    const verNamed = btn('保存命名版本', 'inkwell-btn inkwell-btn-ghost inkwell-btn-xs')
     verActions.append(verRefresh, verNamed)
     verHead.append(verTitle, verActions)
     const verBox = el('div', 'inkwell-version-list')
     verCard.append(verHead, verBox)
 
     // ---------- sync log (current launch only) ----------
-    const logCard = el('div', 'inkwell-card')
+    const logCard = el('div', 'inkwell-card inkwell-section')
     const logHead = el('div', 'inkwell-section-head')
     const logTitle = el('div', 'inkwell-section-title', '同步记录')
     const logHint = el('div', 'inkwell-section-hint', '本次启动')
@@ -151,11 +146,10 @@ export class InkwellSyncView extends ItemView {
     const logBox = el('div', 'inkwell-log-list')
     logCard.append(logHead, logBox)
 
-    root.append(card, actions, recentCard, verCard, logCard)
+    root.append(header, statusLine, meta, progressWrap, recentCard, verCard, logCard)
 
     this.els = {
       root,
-      card,
       dot,
       pillText,
       title,
@@ -165,7 +159,6 @@ export class InkwellSyncView extends ItemView {
       progressLabel,
       bar,
       btnSync,
-      btnUpload,
       btnTasks,
       recentTitle,
       recentHint,
@@ -184,7 +177,6 @@ export class InkwellSyncView extends ItemView {
     }
 
     btnSync.onclick = () => void this.runSyncFromView()
-    btnUpload.onclick = () => void this.runUploadFromView()
     btnTasks.onclick = () => void this.plugin.activateTasksView()
     verRefresh.onclick = () => void this.refreshVersions(true)
     verNamed.onclick = () => {
@@ -198,11 +190,6 @@ export class InkwellSyncView extends ItemView {
 
   private async runSyncFromView() {
     await this.plugin.sync(true, 'manual')
-    this.refresh(true)
-  }
-
-  private async runUploadFromView() {
-    await this.plugin.uploadUntrackedNotes()
     this.refresh(true)
   }
 
@@ -222,54 +209,35 @@ export class InkwellSyncView extends ItemView {
     const state = this.plugin.data.state
     const settings = this.plugin.data.settings
     const p = this.plugin.progress || { active: false, phase: '', done: 0, total: 0, detail: '' }
-    const uploading = !!this.plugin.uploadingPromise
     const syncing = !!this.plugin.syncingPromise || !!p.active
     const configured = !!(settings.serverUrl && settings.token)
-    const setCardState = (s: '' | 'is-ok' | 'is-error' | 'is-syncing' | 'is-idle') => {
-      if (!e.card) return
-      e.card.classList.remove('is-ok', 'is-error', 'is-syncing', 'is-idle')
-      if (s) e.card.classList.add(s)
-    }
 
     // status
     if (p.active) {
-      setCardState('is-syncing')
-      e.dot.className = 'inkwell-dot inkwell-sync-pulse is-syncing'
-      e.dot.style.background = 'var(--interactive-accent, #6366f1)'
-      e.title.textContent = `Inkwell 同步中 · ${p.phase || '处理中'}`
-      if (e.pillText) e.pillText.textContent = '同步中'
-      e.statusLine.style.color = 'var(--text-normal)'
+      e.dot.className = 'inkwell-dot is-syncing inkwell-sync-pulse'
+      if (e.pillText) e.pillText.textContent = p.phase || '同步中'
+      e.statusLine.className = 'inkwell-status-line'
       e.statusLine.textContent = p.detail || '正在同步，请稍候…'
     } else if (state.lastError) {
-      setCardState('is-error')
       e.dot.className = 'inkwell-dot is-error'
-      e.dot.style.background = 'var(--text-error, #e5484d)'
-      e.title.textContent = 'Inkwell 同步失败'
-      if (e.pillText) e.pillText.textContent = '异常'
-      e.statusLine.style.color = 'var(--text-error, #e5484d)'
+      if (e.pillText) e.pillText.textContent = '同步失败'
+      e.statusLine.className = 'inkwell-status-line is-error'
       e.statusLine.textContent = state.lastError
     } else if (state.lastSyncAt) {
-      setCardState('is-ok')
       e.dot.className = 'inkwell-dot is-ok'
-      e.dot.style.background = 'var(--text-success, #3fb950)'
-      e.title.textContent = 'Inkwell 已同步'
-      if (e.pillText) e.pillText.textContent = '已连接'
-      e.statusLine.style.color = 'var(--text-muted)'
-      e.statusLine.textContent = `上次同步：${fmtTime(state.lastSyncAt)}${settings.autoSync ? (settings.adaptiveSync !== false ? ' · 自适应轮询' : ` · 自动每 ${Math.max(15, Number(settings.intervalSec) || 60)} 秒`) : ' · 自动同步已关闭'}`
+      if (e.pillText) e.pillText.textContent = '已同步'
+      e.statusLine.className = 'inkwell-status-line'
+      e.statusLine.textContent = `上次同步 ${fmtTime(state.lastSyncAt)}${settings.autoSync ? (settings.adaptiveSync !== false ? ' · 自适应轮询' : ` · 每 ${Math.max(15, Number(settings.intervalSec) || 60)} 秒`) : ' · 自动同步已关闭'}`
     } else if (!configured) {
-      setCardState('is-idle')
       e.dot.className = 'inkwell-dot is-idle'
-      e.dot.style.background = 'var(--text-faint)'
-      e.title.textContent = 'Inkwell 未配置'
       if (e.pillText) e.pillText.textContent = '未配置'
-      e.statusLine.textContent = '请在本插件设置中填写服务器地址与访问令牌'
+      e.statusLine.className = 'inkwell-status-line'
+      e.statusLine.textContent = '请在插件设置中填写服务器地址与访问令牌'
     } else {
-      setCardState('is-idle')
       e.dot.className = 'inkwell-dot is-idle'
-      e.dot.style.background = 'var(--text-faint)'
-      e.title.textContent = 'Inkwell 等待首次同步'
       if (e.pillText) e.pillText.textContent = '待同步'
-      e.statusLine.textContent = '点击下方「立即同步」。首次同步会把 Inkwell 笔记拉取到当前 vault；同名本地文件会保留并自动关联，不会被覆盖。'
+      e.statusLine.className = 'inkwell-status-line'
+      e.statusLine.textContent = '首次同步会把 Inkwell 笔记拉取到当前 vault；同名本地文件会保留并自动关联。'
     }
 
     const tracked = Object.keys(state.notes || {}).length
@@ -279,15 +247,8 @@ export class InkwellSyncView extends ItemView {
     if (e.statUntrackedVal) e.statUntrackedVal.textContent = String(untracked)
     if (e.statUntrackedTile) e.statUntrackedTile.classList.toggle('is-warn', untracked > 0)
     if (e.statMediaVal) e.statMediaVal.textContent = String(mediaCount)
-    const host = String(settings.serverUrl || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '') || '未填写'
     if (e.metaNote) {
-      e.metaNote.textContent = [
-        `设备 ${settings.deviceName || 'Obsidian'} · 服务器 ${host}`,
-        '校验：frontmatter 写入稳定 inkwell_id + SHA-256 内容指纹；离线移动/改名后连网按 ID 自动找回，不产生副本。',
-        typeof this.plugin.compatibilityInfo === 'function' ? this.plugin.compatibilityInfo().message : '',
-      ]
-        .filter(Boolean)
-        .join('\n')
+      e.metaNote.textContent = typeof this.plugin.compatibilityInfo === 'function' ? this.plugin.compatibilityInfo().message : ''
     }
 
     // progress bar
@@ -311,10 +272,8 @@ export class InkwellSyncView extends ItemView {
     }
 
     // buttons
-    e.btnSync.disabled = syncing || uploading
-    e.btnSync.textContent = syncing && !uploading ? '同步中…' : '立即同步'
-    e.btnUpload.disabled = syncing || uploading
-    e.btnUpload.textContent = uploading ? '上传中…' : '上传本地未同步笔记'
+    e.btnSync.disabled = syncing
+    e.btnSync.textContent = syncing ? '同步中' : '同步'
     e.verRefresh.disabled = false
   }
 

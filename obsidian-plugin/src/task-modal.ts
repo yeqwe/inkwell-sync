@@ -86,13 +86,11 @@ export class TaskEditorModal extends Modal {
     const editing = !!task
 
     const head = el('div', 'inkwell-modal-head')
-    const mark = el('div', 'inkwell-brand-mark is-sm')
-    mark.append(el('span', 'inkwell-brand-drop'))
     const headText = el('div', 'inkwell-modal-head-text')
     const h = el('h2', 'inkwell-modal-title', editing ? '编辑 Inkwell 任务' : '新建 Inkwell 任务')
     const sub = el('div', 'inkwell-modal-sub', editing ? '修改会立即同步到 Inkwell 云端与其它设备' : '任务会保存到 Inkwell 云端，并在网页与 Obsidian 中同步')
     headText.append(h, sub)
-    head.append(mark, headText)
+    head.append(headText)
     root.append(head)
 
     const err = el('div', 'inkwell-error')

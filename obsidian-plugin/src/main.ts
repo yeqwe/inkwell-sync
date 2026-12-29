@@ -297,8 +297,6 @@ export default class InkwellSyncPlugin extends Plugin {
   private dirtyIds = new Set<string>()
   private pendingDeletes = new Set<string>()
   private syncingPromise: Promise<SyncStats | null> | null = null
-  /** Single-flight guard for "上传本地未同步笔记" — prevents concurrent duplicates. */
-  uploadingPromise: Promise<void> | null = null
   progress: SyncProgress = { active: false, phase: '空闲', done: 0, total: 0, detail: '' }
   lastActiveFile: TFile | null = null
   ribbonEl: HTMLElement | null = null
@@ -343,7 +341,6 @@ export default class InkwellSyncPlugin extends Plugin {
     this.addCommand({ id: 'open-panel', name: '打开 Inkwell 同步面板', callback: () => void this.activateView() })
     this.addCommand({ id: 'open-tasks', name: '打开 Inkwell 任务面板', callback: () => void this.activateTasksView() })
     this.addCommand({ id: 'sync-now', name: '立即同步', callback: () => void this.sync(true, 'manual') })
-    this.addCommand({ id: 'upload-local', name: '上传本地未同步笔记到 Inkwell', callback: () => void this.uploadUntrackedNotes() })
     this.addCommand({
       id: 'version-history',
       name: '查看当前笔记的 Inkwell 版本历史',
@@ -375,7 +372,9 @@ export default class InkwellSyncPlugin extends Plugin {
     this.registerEvent(
       this.app.vault.on('create', (file: any) => {
         if (this.suppressEvents > 0 || !file || !file.path || !/\.md$/i.test(file.path)) return
-        // Untracked local files are never auto-uploaded (safety); they go through the explicit command.
+        if (isHiddenPath(file.path)) return
+        // New local notes are detected and uploaded automatically by the next sync.
+        this.scheduleAutoSync()
       }),
     )
     this.registerEvent(
@@ -1730,10 +1729,6 @@ export default class InkwellSyncPlugin extends Plugin {
       if (manual) new Notice('请先在插件设置中填写 Inkwell 服务器地址与访问令牌（Inkwell 设置 → Obsidian 同步 里可生成）')
       return null
     }
-    if (this.uploadingPromise) {
-      if (manual) new Notice('Inkwell 正在上传本地笔记，请等待当前任务结束…')
-      return null
-    }
     if (this.syncingPromise) {
       if (manual) new Notice('Inkwell 正在同步中，请等待当前同步结束…')
       return this.syncingPromise
@@ -1871,7 +1866,10 @@ export default class InkwellSyncPlugin extends Plugin {
     this.setProgress({ phase: '拉取远端变更', done: stats.pulled + (stats.adopted || 0), total: 0, detail: '读取变更列表…' })
     await this.pull(client, stats)
 
-    const deferred = deleteFailures + pushFailures
+    // 4) Auto-detect untracked local Markdown notes (new notes written in Obsidian) and upload them.
+    // Runs after pull so remote notes can adopt same-path local files first, avoiding duplicates.
+    const autoUpload = await this.syncUntrackedLocalNotes(client, stats)
+    const deferred = deleteFailures + pushFailures + autoUpload.failed
     stats.deferred = deferred
     this.data.state.lastSyncAt = Date.now()
     const deferredMsg = deferred > 0 ? `有 ${deferred} 项本地变更未推送，将自动重试` : ''
@@ -2639,34 +2637,11 @@ export default class InkwellSyncPlugin extends Plugin {
     return this.noteIdByPath(file.path)
   }
 
-  async uploadUntrackedNotes(): Promise<void> {
-    if (!this.data.settings.token) {
-      new Notice('请先在插件设置中填写访问令牌')
-      return
-    }
-    if (this.uploadingPromise) {
-      new Notice('Inkwell 正在上传本地未同步笔记，请等待当前任务结束…')
-      return this.uploadingPromise
-    }
-    this.uploadingPromise = (async () => {
-      // Serialize with an in-flight sync so pull/adopt cannot race note creation.
-      if (this.syncingPromise) {
-        try {
-          await this.syncingPromise
-        } catch {}
-      }
-      await this.runUploadUntrackedNotes()
-    })().finally(() => {
-      this.uploadingPromise = null
-      this.updateStatusBar()
-      this.scheduleViewRefresh(true)
-    })
-    return this.uploadingPromise
-  }
-
-  private async runUploadUntrackedNotes(): Promise<void> {
-    const client = this.getClient()
-    const files = this.app.vault.getMarkdownFiles()
+  /**
+   * Detect untracked local Markdown notes and upload them as new Inkwell notes.
+   * Called by runSync() after pull (single-flight) so no separate manual upload action is needed.
+   */
+  private async syncUntrackedLocalNotes(client: InkwellClient, stats: SyncStats): Promise<{ uploaded: number; failed: number }> {
     const isTrackedNow = (path: string) => {
       const id = this.noteIdByPath(path)
       if (id && this.data.state.notes[id]) return true
@@ -2676,31 +2651,26 @@ export default class InkwellSyncPlugin extends Plugin {
       }
       return false
     }
-    const untracked = files.filter((f: any) => !isHiddenPath(f.path) && !isTrackedNow(f.path))
-    if (!untracked.length) {
-      new Notice('没有未同步的本地 Markdown 笔记')
-      return
+    let files: any[] = []
+    try {
+      files = this.app.vault.getMarkdownFiles() || []
+    } catch {
+      files = []
     }
+    const untracked = files.filter((f: any) => f && f.path && !isHiddenPath(f.path) && !isTrackedNow(f.path))
+    if (!untracked.length) return { uploaded: 0, failed: 0 }
     let ok = 0
     let fail = 0
-    let skipped = 0
-    const uploadedFiles: RecentFileChange[] = []
-    this.setProgress({ active: true, phase: '上传本地笔记', done: 0, total: untracked.length, detail: `共 ${untracked.length} 篇待上传` })
-    this.updateStatusBar()
-    this.scheduleViewRefresh(false)
+    this.setProgress({ active: true, phase: '上传本地新笔记', done: 0, total: untracked.length, detail: `检测到 ${untracked.length} 篇未同步笔记` })
     for (let idx = 0; idx < untracked.length; idx++) {
-      if (this.disposed) throw new Error('Inkwell 上传已停止（插件已卸载）')
+      if (this.disposed) throw new Error('Inkwell 同步已停止（插件已卸载）')
       const f: any = untracked[idx]
-      this.setProgress({ phase: '上传本地笔记', done: idx, total: untracked.length, detail: `第 ${idx + 1}/${untracked.length} 篇 · ${f.basename || f.path}` })
-      // Re-check live state: a concurrent/adopted mapping must never trigger another create.
-      if (isTrackedNow(f.path)) {
-        skipped++
-        continue
-      }
+      this.setProgress({ phase: '上传本地新笔记', done: idx, total: untracked.length, detail: `第 ${idx + 1}/${untracked.length} 篇 · ${f.basename || f.path}` })
+      if (isTrackedNow(f.path)) continue
       try {
         const raw = await this.app.vault.adapter.read(f.path)
         const local = parseLocalNote(raw, f.path)
-        await this.uploadLocalAttachments(client, local.body, f.path)
+        await this.uploadLocalAttachments(client, local.body, f.path, stats)
         const remoteBody = rewriteMediaToRemote(local.body, this.data.state.media, f.path)
         const created = await client.createNote({
           title: local.title,
@@ -2712,6 +2682,13 @@ export default class InkwellSyncPlugin extends Plugin {
           author: 'obsidian',
           message: '导入自 Obsidian',
         })
+        // Persist the mapping immediately after create, before touching the local file:
+        // if stamping/writing fails, the next sync must not create a duplicate remote note.
+        this.data.state.notes[created.id] = {
+          ...mappingFromRemote(created, f.path),
+          title: f.basename,
+        }
+        await this.savePluginData()
         // Stamp the new note id (overwrites any duplicated/old inkwell_id in this untracked copy).
         let nextRaw = raw
         if (local.inkwellId !== created.id) nextRaw = stampInkwellId(raw, created.id)
@@ -2736,46 +2713,15 @@ export default class InkwellSyncPlugin extends Plugin {
             this.suppressEvents--
           }
         }
-        this.data.state.notes[created.id] = {
-          ...mappingFromRemote(created, f.path),
-          title: f.basename,
-        }
-        // Persist after every note so an interruption or crash never loses the mapping.
-        await this.savePluginData()
         ok++
-        uploadedFiles.push({ path: f.path, action: '上传本地新笔记' })
+        stats.pushed = (stats.pushed || 0) + 1
+        recordChange(stats, f.path, '自动上传本地新笔记')
       } catch (e) {
         fail++
-        console.warn('[inkwell-sync] upload failed', f.path, e)
+        console.warn('[inkwell-sync] auto upload failed', f.path, e)
       }
     }
-    if (ok > 0) {
-      this.pushSyncLog({
-        at: Date.now(),
-        trigger: 'manual',
-        ok: true,
-        ms: 0,
-        pulled: 0,
-        pushed: ok,
-        adopted: 0,
-        conflicts: 0,
-        deleted: 0,
-        files: uploadedFiles.slice(0, 40),
-      })
-      this.data.state.lastError = ''
-      this.data.state.lastSyncAt = Date.now()
-    }
-    await this.savePluginData()
-    this.setProgress({
-      active: false,
-      phase: fail ? '部分完成' : '完成',
-      done: untracked.length,
-      total: untracked.length,
-      detail: `上传 ${ok} 篇${skipped ? ` · 跳过已关联 ${skipped} 篇` : ''}${fail ? ` · 失败 ${fail} 篇` : ''}`,
-    })
-    this.updateStatusBar()
-    this.scheduleViewRefresh(true)
-    new Notice(`已上传 ${ok} 篇本地笔记${fail ? `，${fail} 篇失败（可稍后重试）` : ''}`)
+    return { uploaded: ok, failed: fail }
   }
 
   openVersionHistoryFor(noteId: string, title?: string) {
@@ -2823,13 +2769,7 @@ class InkwellSettingTab extends PluginSettingTab {
 
     const statusText = this.plugin.settingsStatusText()
 
-    const hero = containerEl.createEl('div', { cls: 'inkwell-settings-hero' })
-    const mark = hero.createEl('div', { cls: 'inkwell-brand-mark' })
-    mark.createEl('span', { cls: 'inkwell-brand-drop' })
-    const heroText = hero.createEl('div', { cls: 'inkwell-brand-text' })
-    heroText.createEl('div', { cls: 'inkwell-eyebrow', text: 'INKWELL SYNC' })
-    heroText.createEl('div', { cls: 'inkwell-title', text: 'Obsidian 同步' })
-    const statusEl = heroText.createEl('div', { cls: 'inkwell-status-line', text: statusText })
+    const statusEl = containerEl.createEl('div', { cls: 'inkwell-settings-status', text: statusText })
     this.plugin.setSettingsStatusEl(statusEl)
 
     const compat = this.plugin.compatibilityInfo()
@@ -2850,7 +2790,7 @@ class InkwellSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('同步操作')
-      .setDesc('立即同步、上传本地独有笔记，或打开侧栏同步面板查看进度与历史')
+      .setDesc('立即同步，或打开侧栏同步面板查看进度与历史')
       .addButton((b: any) =>
         b
           .setButtonText('立即同步')
@@ -2859,17 +2799,6 @@ class InkwellSettingTab extends PluginSettingTab {
             await this.plugin.sync(true, 'manual')
             this.display()
           }),
-      )
-      .addButton((b: any) =>
-        b.setButtonText('上传本地未同步笔记').onClick(async () => {
-          b.setDisabled(true)
-          b.setButtonText('上传中…')
-          try {
-            await this.plugin.uploadUntrackedNotes()
-          } finally {
-            this.display()
-          }
-        }),
       )
       .addButton((b: any) =>
         b.setButtonText('打开同步面板').onClick(() => {
@@ -2922,7 +2851,7 @@ class InkwellSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('自动同步')
-      .setDesc('Obsidian 打开期间自动拉取远端变更；本地保存后 1.5 秒防抖推送')
+      .setDesc('打开期间自动同步；本地保存后 1.5 秒防抖推送；新建的本地笔记会自动检测并上传')
       .addToggle((t: any) =>
         t.setValue(!!this.plugin.data.settings.autoSync).onChange(async (v: boolean) => {
           this.plugin.data.settings.autoSync = v
@@ -3019,7 +2948,7 @@ class InkwellSettingTab extends PluginSettingTab {
     const info = containerEl.createEl('div', { cls: 'inkwell-settings-note' })
     info.setText(
       '关联规则：每篇已关联笔记的 frontmatter 会写入稳定 `inkwell_id`（Obsidian 移动文件/文件夹、改名都会保留），变更校验使用 SHA-256 内容指纹。启动/手动同步时会对账：按 inkwell_id 找回离线移动/改名的文件并同步新路径，不产生副本；没有 ID 的旧文件按「文件夹/标题.md」兜底，并用唯一 SHA-256 指纹尝试找回。' +
-        '首次接入已有 vault 时，同路径未关联文件会直接关联并补写 ID，以本地内容为基线、不覆盖、不批量回写；本地独有笔记用「上传本地未同步笔记到 Inkwell」。' +
+        '首次接入已有 vault 时，同路径未关联文件会直接关联并补写 ID，以本地内容为基线、不覆盖、不批量回写；未关联的本地笔记会在同步时自动检测并上传到 Inkwell。' +
         '同一 vault 不要同时启用两套同步工具。冲突优先自动合并；无法合并会生成「冲突副本」并保留 Inkwell 版本，绝不丢数据。' +
         '自适应同步：空闲时自动延长轮询至最多 5 分钟，默认模式下不拉取附件目录、版本历史仅当前笔记版本变化后刷新。',
     )

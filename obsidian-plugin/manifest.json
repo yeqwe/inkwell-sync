@@ -1,7 +1,7 @@
 {
   "id": "inkwell-sync",
   "name": "Inkwell Sync",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "minAppVersion": "1.5.0",
   "description": "Sync your vault with Inkwell: incremental pull/push, 3-way conflict merge using Inkwell version history, version browser and named versions, trash-safe deletes.",
   "author": "Inkwell",

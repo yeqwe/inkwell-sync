@@ -18,13 +18,11 @@ function btn(text: string, cls = ''): HTMLButtonElement {
 
 function makeHead(title: string, subtitle = ''): { head: HTMLElement; sub: HTMLElement; text: HTMLElement } {
   const head = el('div', 'inkwell-modal-head')
-  const mark = el('div', 'inkwell-brand-mark is-sm')
-  mark.append(el('span', 'inkwell-brand-drop'))
   const textWrap = el('div', 'inkwell-modal-head-text')
   const h2 = el('h2', 'inkwell-modal-title', title)
   const sub = el('div', 'inkwell-modal-sub', subtitle)
   textWrap.append(h2, sub)
-  head.append(mark, textWrap)
+  head.append(textWrap)
   return { head, sub, text: h2 }
 }
 
