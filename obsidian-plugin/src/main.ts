@@ -1,5 +1,13 @@
 import { Plugin, Notice, PluginSettingTab, Setting, TFile, TFolder, requestUrl } from 'obsidian'
-import { InkwellClient, ApiError } from './api'
+import { InkwellClient, ApiError, type VersionTimeline } from './api'
+import {
+  PLUGIN_VERSION,
+  SYNC_PROTOCOL_VERSION,
+  evaluateSyncCompatibility,
+  type SyncCapabilities,
+  type SyncCompatibility,
+} from '../../shared/sync-protocol'
+import { adaptivePollDelayMs } from './sync-policy'
 import {
   normBody,
   hashText,
@@ -48,6 +56,8 @@ interface PluginSettings {
   attachmentMaxMb: number
   /** Keep all remote media as full https://… Markdown URLs in Obsidian (no download into assets/) */
   keepRemoteMedia: boolean
+  /** Adaptive scheduling: stretch idle polling, backoff on failures, pause when hidden/offline */
+  adaptiveSync: boolean
 }
 
 interface NoteMapping {
@@ -102,7 +112,10 @@ export interface SyncProgress {
 }
 
 interface SyncState {
+  /** Legacy millisecond `updated_at` boundary (pre-change-feed plugin). Kept for first-run migration only. */
   since: number
+  /** Change-feed cursor (`changes.id`), the authoritative incremental sync position. */
+  sinceSeq?: number
   notes: Record<string, NoteMapping>
   media: Record<string, MediaMapping>
   lastSyncAt: number
@@ -111,6 +124,14 @@ interface SyncState {
   schemaVersion?: number
   /** One-time migration done: local attachment links rewritten to full remote URLs in keepRemoteMedia mode. */
   mediaLocalMigrated?: number
+  /** Durable queue of note ids edited locally and waiting to be pushed (survives reload/update). */
+  pendingPush?: string[]
+  /** Durable queue of note ids deleted locally and waiting to be deleted remotely. */
+  pendingDeletes?: string[]
+  /** Last capability document fetched from the server (advertised protocol/features/limits). */
+  serverCaps?: SyncCapabilities | null
+  serverCapsAt?: number
+  serverCapsFor?: string
   syncLog: SyncLogEntry[]
 }
 
@@ -129,7 +150,15 @@ interface SyncStats {
   conflicts: number
   deleted: number
   skipped: number
+  /** Local changes that failed to push in this round; kept queued for automatic retry. */
+  deferred?: number
   recent: RecentFileChange[]
+}
+
+interface PluginCompatibilityView extends SyncCompatibility {
+  caps: SyncCapabilities | null
+  legacy?: boolean
+  checkedAt?: number
 }
 
 interface ReconcileResult {
@@ -151,10 +180,21 @@ const DEFAULT_SETTINGS: PluginSettings = {
   attachmentScope: 'all',
   attachmentMaxMb: 20,
   keepRemoteMedia: true,
+  adaptiveSync: true,
 }
 
 function defaultState(): SyncState {
-  return { since: 0, notes: {}, media: {}, lastSyncAt: 0, lastError: '', schemaVersion: 0, syncLog: [] }
+  return {
+    since: 0,
+    notes: {},
+    media: {},
+    lastSyncAt: 0,
+    lastError: '',
+    schemaVersion: 0,
+    pendingPush: [],
+    pendingDeletes: [],
+    syncLog: [],
+  }
 }
 
 function isHiddenPath(p: string): boolean {
@@ -272,6 +312,12 @@ export default class InkwellSyncPlugin extends Plugin {
   private settingsStatusEl: HTMLElement | null = null
   private debounceTimer: number | null = null
   private autoTimerId: number | null = null
+  private disposed = false
+  private capsLoading: Promise<SyncCompatibility> | null = null
+  private timelineCache = new Map<string, { at: number; version: number; data: VersionTimeline }>()
+  private consecutiveIdlePolls = 0
+  private consecutiveSyncFailures = 0
+  private wasHidden = false
   private mediaMeta = new Map<string, { key: string; url: string; filename: string; mime: string; size: number; provider: string }>()
   private mediaMetaLoadedAt = 0
   private mediaMetaLoading: Promise<void> | null = null
@@ -339,6 +385,8 @@ export default class InkwellSyncPlugin extends Plugin {
         if (!id) return
         this.pendingDeletes.add(id)
         this.dirtyIds.delete(id)
+        this.syncQueuesToState()
+        void this.savePluginData()
         this.scheduleAutoSync()
       }),
     )
@@ -410,6 +458,12 @@ export default class InkwellSyncPlugin extends Plugin {
       }),
     )
 
+    try {
+      this.registerDomEvent(document as any, 'visibilitychange', () => this.onVisibilityChange())
+      this.registerDomEvent(window as any, 'online', () => this.onConnectivityChange(true))
+      this.registerDomEvent(window as any, 'offline', () => this.onConnectivityChange(false))
+    } catch {}
+
     this.app.workspace.onLayoutReady(() => {
       try {
         const active: any = this.app.workspace.getActiveFile()
@@ -419,15 +473,19 @@ export default class InkwellSyncPlugin extends Plugin {
       this.updateStatusBar()
       this.scheduleViewRefresh(true)
       if (this.data.settings.token && this.data.settings.autoSync) {
-        window.setTimeout(() => void this.sync(false, 'startup'), 2500)
+        window.setTimeout(() => {
+          if (!this.disposed) void this.sync(false, 'startup')
+        }, 2500)
       }
     })
   }
 
   onunload() {
-    if (this.autoTimerId !== null) window.clearInterval(this.autoTimerId)
+    this.disposed = true
+    this.clearAutoTimer()
     if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer)
     if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer)
+    this.settingsStatusEl = null
   }
 
   async loadPluginData() {
@@ -439,10 +497,24 @@ export default class InkwellSyncPlugin extends Plugin {
     this.data.state.notes = this.data.state.notes || {}
     this.data.state.media = this.data.state.media || {}
     if (!Array.isArray(this.data.state.syncLog)) this.data.state.syncLog = []
+    this.dirtyIds = new Set(Array.isArray(this.data.state.pendingPush) ? this.data.state.pendingPush : [])
+    this.pendingDeletes = new Set(Array.isArray(this.data.state.pendingDeletes) ? this.data.state.pendingDeletes : [])
+    this.data.state.pendingPush = [...this.dirtyIds]
+    this.data.state.pendingDeletes = [...this.pendingDeletes]
     this.mediaPathsCache = this.data.state.media
   }
 
+  private syncQueuesToState() {
+    this.data.state.pendingPush = [...this.dirtyIds]
+    this.data.state.pendingDeletes = [...this.pendingDeletes]
+  }
+
+  private queueSignature(): string {
+    return [...this.dirtyIds].sort().join(',') + '|' + [...this.pendingDeletes].sort().join(',')
+  }
+
   async savePluginData() {
+    this.syncQueuesToState()
     await this.saveData(this.data)
   }
 
@@ -453,13 +525,210 @@ export default class InkwellSyncPlugin extends Plugin {
     this.scheduleViewRefresh(true)
   }
 
-  restartAutoTimer() {
-    if (this.autoTimerId !== null) window.clearInterval(this.autoTimerId)
+  /* ---------------- adaptive sync scheduling ---------------- */
+
+  private clearAutoTimer() {
+    if (this.autoTimerId !== null) window.clearTimeout(this.autoTimerId)
     this.autoTimerId = null
-    const sec = Math.max(15, Number(this.data.settings.intervalSec) || 60)
-    this.autoTimerId = window.setInterval(() => {
-      if (this.data.settings.autoSync && this.data.settings.token) void this.sync(false, 'auto')
-    }, sec * 1000)
+  }
+
+  private isHidden(): boolean {
+    try {
+      return typeof document !== 'undefined' && (document as any).visibilityState === 'hidden'
+    } catch {
+      return false
+    }
+  }
+
+  private isOffline(): boolean {
+    try {
+      return typeof navigator !== 'undefined' && (navigator as any).onLine === false
+    } catch {
+      return false
+    }
+  }
+
+  private autoPollAllowed(): boolean {
+    return !this.disposed && !!this.data.settings.token && !!this.data.settings.serverUrl && !!this.data.settings.autoSync
+  }
+
+  /** Exposed for tests/diagnostics: delay policy for the next automatic poll (null = paused). */
+  nextAutoPollDelayMs(): number | null {
+    return adaptivePollDelayMs({
+      baseIntervalSec: Number(this.data.settings.intervalSec) || 60,
+      idleStreak: this.consecutiveIdlePolls,
+      failures: this.consecutiveSyncFailures,
+      adaptive: this.data.settings.adaptiveSync !== false,
+      hidden: this.isHidden(),
+      offline: this.isOffline(),
+      hasPendingWork: this.dirtyIds.size > 0 || this.pendingDeletes.size > 0,
+    })
+  }
+
+  scheduleNextAutoPoll(explicitDelayMs?: number) {
+    this.clearAutoTimer()
+    if (!this.autoPollAllowed()) return
+    const delay = explicitDelayMs !== undefined ? explicitDelayMs : this.nextAutoPollDelayMs()
+    if (delay === null) return
+    this.autoTimerId = window.setTimeout(() => {
+      this.autoTimerId = null
+      void this.autoPollTick()
+    }, Math.max(250, delay))
+  }
+
+  private async autoPollTick() {
+    if (!this.autoPollAllowed() || this.isHidden() || this.isOffline()) return
+    await this.sync(false, 'auto')
+    // sync() normally reschedules in finally; keep polling if it bailed early (e.g. upload in progress).
+    if (this.autoPollAllowed() && this.autoTimerId === null && !this.syncingPromise) this.scheduleNextAutoPoll()
+  }
+
+  restartAutoTimer() {
+    this.clearAutoTimer()
+    this.consecutiveIdlePolls = 0
+    this.consecutiveSyncFailures = 0
+    if (!this.autoPollAllowed()) return
+    if (this.isHidden() || this.isOffline()) return
+    this.scheduleNextAutoPoll()
+  }
+
+  private onVisibilityChange() {
+    const hidden = this.isHidden()
+    if (hidden) {
+      this.wasHidden = true
+      this.clearAutoTimer()
+      return
+    }
+    if (!this.wasHidden) return
+    this.wasHidden = false
+    if (!this.autoPollAllowed() || this.syncingPromise) return
+    // Return to the app: catch up promptly instead of waiting for the idle backoff.
+    this.scheduleNextAutoPoll(1200)
+  }
+
+  private onConnectivityChange(online: boolean) {
+    if (!online) {
+      this.clearAutoTimer()
+      return
+    }
+    if (!this.autoPollAllowed() || this.isHidden() || this.syncingPromise) return
+    this.consecutiveSyncFailures = 0
+    this.scheduleNextAutoPoll(1200)
+  }
+
+  private noteSyncOutcome(stats: SyncStats, trigger: string) {
+    if ((stats.deferred || 0) > 0) {
+      this.consecutiveSyncFailures++
+      this.consecutiveIdlePolls = 0
+      return
+    }
+    this.consecutiveSyncFailures = 0
+    const activity =
+      stats.pulled + stats.pushed + (stats.adopted || 0) + (stats.stamped || 0) + stats.conflicts + stats.deleted + (stats.uploaded || 0)
+    if (activity > 0 || trigger === 'manual' || trigger === 'save') this.consecutiveIdlePolls = 0
+    else this.consecutiveIdlePolls = Math.min(1000, this.consecutiveIdlePolls + 1)
+  }
+
+  /** Drop server-scoped caches when the server URL changes in settings. */
+  onServerChanged() {
+    const st = this.data.state
+    st.serverCaps = undefined
+    st.serverCapsAt = 0
+    st.serverCapsFor = ''
+    this.timelineCache.clear()
+    this.consecutiveIdlePolls = 0
+    this.consecutiveSyncFailures = 0
+  }
+
+  /* ---------------- capability negotiation ---------------- */
+
+  compatibilityInfo(): PluginCompatibilityView {
+    const st = this.data.state
+    const serverUrl = String(this.data.settings.serverUrl || '').trim().replace(/\/+$/, '')
+    const known = !!(st.serverCapsAt && st.serverCapsFor === serverUrl)
+    const caps = known ? st.serverCaps || null : null
+    const base = evaluateSyncCompatibility(PLUGIN_VERSION, SYNC_PROTOCOL_VERSION, caps)
+    if (!known) {
+      return { ...base, state: 'ok', updateNeeded: false, caps: null, message: `插件 v${PLUGIN_VERSION} · 尚未检查服务端兼容性` }
+    }
+    if (!st.serverCaps) {
+      return {
+        ...base,
+        caps: null,
+        legacy: true,
+        checkedAt: st.serverCapsAt,
+        message: `插件 v${PLUGIN_VERSION} · 服务端未提供能力描述，按兼容模式同步`,
+      }
+    }
+    return { ...base, caps, checkedAt: st.serverCapsAt }
+  }
+
+  /** Fetch (and cache for 12h) the server capability document; failures never block syncing. */
+  async ensureCapabilities(client: InkwellClient, force = false): Promise<SyncCompatibility> {
+    const st = this.data.state
+    const serverUrl = String(this.data.settings.serverUrl || '').trim().replace(/\/+$/, '')
+    const known = !!(st.serverCapsAt && st.serverCapsFor === serverUrl)
+    const freshMs = 12 * 60 * 60 * 1000
+    if (!force && known && Date.now() - (st.serverCapsAt || 0) < freshMs) return this.compatibilityInfo()
+    if (this.capsLoading) return this.capsLoading
+    this.capsLoading = (async () => {
+      try {
+        const caps = await this.withRetry(() => client.getSyncCapabilities(PLUGIN_VERSION, SYNC_PROTOCOL_VERSION), 2)
+        if (!caps || typeof caps.protocol !== 'number') throw new Error('服务端能力描述格式无效')
+        st.serverCaps = caps
+        st.serverCapsAt = Date.now()
+        st.serverCapsFor = serverUrl
+      } catch (e) {
+        const status = e instanceof ApiError ? e.status : 0
+        // Old server without the endpoint (or rejecting the params): remember and use legacy-compatible mode.
+        if (status === 404 || status === 400) {
+          st.serverCaps = null
+          st.serverCapsAt = Date.now()
+          st.serverCapsFor = serverUrl
+        }
+        console.warn('[inkwell-sync] capabilities unavailable', e)
+      } finally {
+        this.capsLoading = null
+      }
+      return this.compatibilityInfo()
+    })()
+    return this.capsLoading
+  }
+
+  async checkCompatibility(force = true): Promise<PluginCompatibilityView> {
+    await this.ensureCapabilities(this.getClient(), force)
+    await this.savePluginData()
+    this.updateStatusBar()
+    this.scheduleViewRefresh(true)
+    return this.compatibilityInfo()
+  }
+
+  private supportsFeature(name: keyof SyncCapabilities['features']): boolean {
+    const caps = this.data.state.serverCaps
+    return !!(caps && caps.features && caps.features[name])
+  }
+
+  /* ---------------- version timeline cache ---------------- */
+
+  async getVersionTimelineCached(noteId: string, limit = 12, force = false): Promise<VersionTimeline> {
+    const key = `${noteId}:${limit}`
+    const mappingVersion = this.data.state.notes[noteId]?.version
+    const hit = this.timelineCache.get(key)
+    if (!force && hit && hit.version === mappingVersion && Date.now() - hit.at < 10 * 60_000) return hit.data
+    const data = await this.getClient().getVersionTimeline(noteId, limit)
+    const version = typeof data.currentVersion === 'number' ? data.currentVersion : mappingVersion || 0
+    this.timelineCache.set(key, { at: Date.now(), version, data })
+    return data
+  }
+
+  invalidateTimeline(noteId?: string) {
+    if (!noteId) {
+      this.timelineCache.clear()
+      return
+    }
+    for (const key of [...this.timelineCache.keys()]) {
+      if (key.startsWith(noteId + ':')) this.timelineCache.delete(key)
+    }
   }
 
   getClient(): InkwellClient {
@@ -857,13 +1126,24 @@ export default class InkwellSyncPlugin extends Plugin {
     this.mediaMetaLoading = (async () => {
       try {
         const all = new Map<string, { key: string; url: string; filename: string; mime: string; size: number; provider: string }>()
+        const limit = Math.min(200, Math.max(1, Number(this.data.state.serverCaps?.limits?.mediaPage) || 200))
+        const keyset = this.supportsFeature('mediaKeyset')
         let offset = 0
+        let cursor: string | undefined
         for (let i = 0; i < 100; i++) {
-          const res = await client.listMedia(200, offset)
+          if (this.disposed) break
+          const res = keyset ? await client.listMedia(limit, { cursor }) : await client.listMedia(limit, offset)
           const items = res.items || []
           for (const it of items) all.set(it.key, it)
-          offset += items.length
-          if (!items.length || offset >= (res.total || 0)) break
+          // No total count from the server (COUNT(*) was a D1 scan). Prefer keyset pagination when
+          // the server advertises it; fall back to short-page offset pagination for old servers.
+          if (keyset) {
+            cursor = res.nextCursor || undefined
+            if (!res.hasMore || !cursor) break
+          } else {
+            offset += items.length
+            if (items.length < limit) break
+          }
         }
         this.mediaMeta = all
         this.mediaMetaLoadedAt = Date.now()
@@ -1314,6 +1594,7 @@ export default class InkwellSyncPlugin extends Plugin {
     this.suppressEvents++
     try {
       for (let idx = 0; idx < total; idx++) {
+        if (this.disposed) throw new Error('Inkwell 同步已停止（插件已卸载）')
         const id = ids[idx]
         const m = notes[id]
         const t = m ? target.get(id) : undefined
@@ -1444,6 +1725,7 @@ export default class InkwellSyncPlugin extends Plugin {
   /* ---------------- sync orchestration ---------------- */
 
   async sync(manual = false, trigger?: string): Promise<SyncStats | null> {
+    if (this.disposed) return null
     if (!this.data.settings.token || !this.data.settings.serverUrl) {
       if (manual) new Notice('请先在插件设置中填写 Inkwell 服务器地址与访问令牌（Inkwell 设置 → Obsidian 同步 里可生成）')
       return null
@@ -1457,13 +1739,21 @@ export default class InkwellSyncPlugin extends Plugin {
       return this.syncingPromise
     }
     const trg = trigger || (manual ? 'manual' : 'auto')
+    this.clearAutoTimer()
     this.syncStartedAt = Date.now()
     this.syncTrigger = trg
     this.progress = { active: true, phase: '准备同步', done: 0, total: 0, detail: '' }
     this.updateStatusBar()
     this.scheduleViewRefresh(false)
     this.syncingPromise = this.runSync(manual, trg)
+      .then((stats) => {
+        this.noteSyncOutcome(stats, trg)
+        return stats
+      })
       .catch((e) => {
+        this.consecutiveSyncFailures++
+        this.consecutiveIdlePolls = 0
+        if (this.disposed) return null
         const msg = e instanceof Error ? e.message : String(e)
         this.data.state.lastError = msg
         const prevLog = this.data.state.syncLog[this.data.state.syncLog.length - 1]
@@ -1494,8 +1784,10 @@ export default class InkwellSyncPlugin extends Plugin {
       })
       .finally(() => {
         this.syncingPromise = null
+        if (this.disposed) return
         this.updateStatusBar()
         this.scheduleViewRefresh(true)
+        this.scheduleNextAutoPoll()
       })
     return this.syncingPromise
   }
@@ -1505,39 +1797,57 @@ export default class InkwellSyncPlugin extends Plugin {
     const startedAt = Date.now()
     const stats: SyncStats = { pushed: 0, pulled: 0, adopted: 0, stamped: 0, conflicts: 0, deleted: 0, skipped: 0, recent: [] }
     const prevSince = this.data.state.since
+    const prevSinceSeq = this.data.state.sinceSeq
     const prevLogLen = (this.data.state.syncLog || []).length
     const prevError = this.data.state.lastError || ''
     const prevSchema = this.data.state.schemaVersion || 0
     const prevLocalMigrated = !!this.data.state.mediaLocalMigrated
+    const prevQueues = this.queueSignature()
+    const prevCapsAt = this.data.state.serverCapsAt || 0
+    const prevCapsFor = this.data.state.serverCapsFor || ''
+
+    // Negotiate capabilities first (cached 12h): additive server features are adopted
+    // automatically, and only a real protocol break pauses syncing.
+    const compat = await this.ensureCapabilities(client)
+    if (compat.state === 'update-required') throw new Error(compat.message)
 
     // 0) Local reconciliation first (works even when network is down): recover offline moves via
     // inkwell_id, stamp IDs once, migrate legacy FNV baselines to SHA-256, deep-check local edits.
     const rec = await this.reconcileMappings({ deep: manual || trigger === 'startup' })
     if (rec.stamped) stats.stamped = rec.stamped
-    this.setProgress({ active: true, phase: '读取附件目录', done: 0, total: 0, detail: '' })
-    await this.loadMediaMeta(client, true)
-    this.mediaPathsCache = this.data.state.media
+    // Remote media metadata is only needed when links are localized into assets/. The default
+    // keepRemoteMedia mode stores full https URLs and never fetches the media directory.
+    if (this.data.settings.keepRemoteMedia === false) {
+      this.setProgress({ active: true, phase: '读取附件目录', done: 0, total: 0, detail: '' })
+      await this.loadMediaMeta(client, true)
+      this.mediaPathsCache = this.data.state.media
+    }
     // One-time: notes that still reference local assets/ paths (old downloads / pasted-and-uploaded images)
     // are switched to the same full https://… remote Markdown URLs as Web so Obsidian renders them online.
     const localLinksMigrated = await this.migrateMappedLocalMediaLinksToRemote()
 
-    // 1) local deletes
+    // 1) local deletes (failed ones stay queued and are persisted for retry/reload)
+    let deleteFailures = 0
     const deletes = [...this.pendingDeletes]
     this.pendingDeletes.clear()
     for (let i = 0; i < deletes.length; i++) {
+      if (this.disposed) throw new Error('Inkwell 同步已停止（插件已卸载）')
       const id = deletes[i]
       this.setProgress({ phase: '推送删除', done: i, total: deletes.length, detail: `第 ${i + 1}/${deletes.length} 篇` })
       try {
         await this.pushDelete(client, id, stats)
       } catch (e) {
         this.pendingDeletes.add(id)
+        deleteFailures++
         console.warn('[inkwell-sync] delete failed', id, e)
       }
     }
     // 2) local edits
+    let pushFailures = 0
     const dirty = [...this.dirtyIds]
     this.dirtyIds.clear()
     for (let i = 0; i < dirty.length; i++) {
+      if (this.disposed) throw new Error('Inkwell 同步已停止（插件已卸载）')
       const id = dirty[i]
       this.setProgress({ phase: '推送修改', done: i, total: dirty.length, detail: `第 ${i + 1}/${dirty.length} 篇` })
       try {
@@ -1547,8 +1857,13 @@ export default class InkwellSyncPlugin extends Plugin {
           // handled inside pushModified/resolveConflict
         } else {
           this.dirtyIds.add(id)
+          pushFailures++
           console.warn('[inkwell-sync] push failed', id, e)
-          if (manual) throw e
+          if (manual) {
+            // Do not lose the remaining snapshot when the manual run aborts early.
+            for (let j = i + 1; j < dirty.length; j++) this.dirtyIds.add(dirty[j])
+            throw e
+          }
         }
       }
     }
@@ -1556,8 +1871,11 @@ export default class InkwellSyncPlugin extends Plugin {
     this.setProgress({ phase: '拉取远端变更', done: stats.pulled + (stats.adopted || 0), total: 0, detail: '读取变更列表…' })
     await this.pull(client, stats)
 
+    const deferred = deleteFailures + pushFailures
+    stats.deferred = deferred
     this.data.state.lastSyncAt = Date.now()
-    this.data.state.lastError = ''
+    const deferredMsg = deferred > 0 ? `有 ${deferred} 项本地变更未推送，将自动重试` : ''
+    this.data.state.lastError = deferredMsg
     const changedCount = stats.pulled + stats.pushed + (stats.adopted || 0) + (stats.stamped || 0) + stats.conflicts + stats.deleted
     const hasChanges = changedCount > 0
     const parts: string[] = [`拉取 ${stats.pulled}`]
@@ -1568,11 +1886,11 @@ export default class InkwellSyncPlugin extends Plugin {
     if (stats.conflicts) parts.push(`冲突 ${stats.conflicts}`)
     if (stats.deleted) parts.push(`删除 ${stats.deleted}`)
     const summary = parts.join(' · ')
-    if (hasChanges) {
+    if (hasChanges || deferred > 0) {
       this.pushSyncLog({
         at: Date.now(),
         trigger,
-        ok: true,
+        ok: deferred === 0,
         ms: Date.now() - startedAt,
         pulled: stats.pulled,
         pushed: stats.pushed,
@@ -1580,6 +1898,7 @@ export default class InkwellSyncPlugin extends Plugin {
         stamped: stats.stamped || 0,
         conflicts: stats.conflicts,
         deleted: stats.deleted,
+        ...(deferred > 0 ? { error: deferredMsg } : {}),
         files: stats.recent.slice(0, 40),
       })
     }
@@ -1587,18 +1906,40 @@ export default class InkwellSyncPlugin extends Plugin {
     const recChanged = rec.stamped > 0 || rec.migratedHashes > 0 || rec.moved.length > 0
     const needSave =
       hasChanges ||
+      deferred > 0 ||
       recChanged ||
       localLinksMigrated > 0 ||
       prevLocalMigrated !== !!this.data.state.mediaLocalMigrated ||
       prevSince !== this.data.state.since ||
       prevError !== '' ||
+      prevSinceSeq !== this.data.state.sinceSeq ||
+      prevQueues !== this.queueSignature() ||
+      prevCapsAt !== (this.data.state.serverCapsAt || 0) ||
+      prevCapsFor !== (this.data.state.serverCapsFor || '') ||
       prevSchema !== (this.data.state.schemaVersion || 0) ||
       prevLogLen !== (this.data.state.syncLog || []).length
     if (needSave) await this.savePluginData()
-    this.setProgress({ active: false, phase: hasChanges || recChanged ? '完成' : '无变更', done: 0, total: 0, detail: hasChanges ? summary : recChanged ? `关联检查完成：移动恢复 ${rec.moved.length} · 写入关联 ID ${rec.stamped}` : '没有需要同步的更新' })
+    const phase = deferred > 0 ? '部分完成' : hasChanges || recChanged ? '完成' : '无变更'
+    this.setProgress({
+      active: false,
+      phase,
+      done: 0,
+      total: 0,
+      detail: deferredMsg || (hasChanges ? summary : recChanged ? `关联检查完成：移动恢复 ${rec.moved.length} · 写入关联 ID ${rec.stamped}` : '没有需要同步的更新'),
+    })
     this.updateStatusBar()
-    this.scheduleViewRefresh(hasChanges || recChanged)
-    if (manual) new Notice(hasChanges ? `Inkwell 同步完成：${summary}` : recChanged ? `Inkwell 关联检查完成：移动恢复 ${rec.moved.length} · 写入关联 ID ${rec.stamped}` : 'Inkwell 已是最新，没有需要同步的变更')
+    this.scheduleViewRefresh(hasChanges || recChanged || deferred > 0)
+    if (manual) {
+      new Notice(
+        deferred > 0
+          ? `Inkwell 同步部分完成：${summary}；${deferredMsg}`
+          : hasChanges
+            ? `Inkwell 同步完成：${summary}`
+            : recChanged
+              ? `Inkwell 关联检查完成：移动恢复 ${rec.moved.length} · 写入关联 ID ${rec.stamped}`
+              : 'Inkwell 已是最新，没有需要同步的变更',
+      )
+    }
     return stats
   }
 
@@ -1781,9 +2122,17 @@ export default class InkwellSyncPlugin extends Plugin {
 
   async pull(client: InkwellClient, stats: SyncStats) {
     let cursor: string | undefined = undefined
-    let since = this.data.state.since || 0
-    let maxSince = since
+    // Resolve the starting position. Change-feed cursor ids are small sequence numbers; values
+    // >= 1e11 are legacy millisecond boundaries (including builds that mistakenly stored a ms
+    // timestamp in sinceSeq). The server maps the legacy value once; the reply's nextSince is a
+    // real sequence id which replaces it — never combine the two spaces with Math.max().
+    const st = this.data.state
+    let since = 0
+    if (typeof st.sinceSeq === 'number' && Number.isFinite(st.sinceSeq) && st.sinceSeq > 0) since = st.sinceSeq
+    else if (typeof st.since === 'number' && Number.isFinite(st.since) && st.since > 0) since = st.since
+    else since = 0
     for (let page = 0; page < 1200; page++) {
+      if (this.disposed) throw new Error('Inkwell 同步已停止（插件已卸载）')
       const res = await this.withRetry(() => client.syncChanges({ since, cursor, limit: 200, includeBody: false }))
       const changes = res.changes || []
       this.setProgress({
@@ -1793,12 +2142,14 @@ export default class InkwellSyncPlugin extends Plugin {
         total: 0,
         detail: `第 ${page + 1} 页 · 本页 ${changes.length} 条 · 已拉取 ${stats.pulled} · 关联 ${stats.adopted || 0}`,
       })
+      const failed: string[] = []
       let idx = 0
       for (const ch of changes) {
         idx++
         try {
           await this.applyRemoteChange(client, ch, stats)
         } catch (e) {
+          failed.push(ch && ch.id ? String(ch.id) : '?')
           console.warn('[inkwell-sync] apply remote failed', ch && ch.id, e)
         }
         if (idx % 10 === 0) {
@@ -1813,10 +2164,21 @@ export default class InkwellSyncPlugin extends Plugin {
         try {
           await this.applyRemoteGone(client, t.id, stats, '永久删除')
         } catch (e) {
+          failed.push(t && t.id ? String(t.id) : '?')
           console.warn('[inkwell-sync] tombstone failed', t && t.id, e)
         }
       }
-      if (typeof res.nextSince === 'number') maxSince = Math.max(maxSince, res.nextSince)
+      if (failed.length) {
+        // Never advance the cursor past changes that failed to apply. Re-fetching this page
+        // next round is safe: already-applied entries are skipped by mapping version checks.
+        throw new Error(`远端变更处理失败（${failed.length} 条），已保留同步进度，稍后自动重试`)
+      }
+      // Page fully applied: commit this page's sequence id immediately so later page failures
+      // keep earlier progress.
+      if (typeof res.nextSince === 'number' && Number.isFinite(res.nextSince)) {
+        st.sinceSeq = res.nextSince
+        st.since = 0
+      }
       cursor = res.nextCursor || undefined
       this.setProgress({
         phase: '拉取远端变更',
@@ -1825,7 +2187,6 @@ export default class InkwellSyncPlugin extends Plugin {
       })
       if (!cursor) break
     }
-    this.data.state.since = maxSince
   }
 
   async applyRemoteChange(client: InkwellClient, meta: RemoteNote, stats: SyncStats) {
@@ -1993,6 +2354,8 @@ export default class InkwellSyncPlugin extends Plugin {
           return
         } catch (e) {
           console.warn('[inkwell-sync] preserve deleted local failed', e)
+          // Keep the mapping and fail this remote change so the cursor is not advanced past it.
+          throw e
         }
       } else {
         await this.trashLocal(mapping.path)
@@ -2069,6 +2432,7 @@ export default class InkwellSyncPlugin extends Plugin {
           return
         } catch (e) {
           console.warn('[inkwell-sync] preserve purged local failed', e)
+          throw e
         }
       } else {
         await this.trashLocal(mapping.path)
@@ -2325,6 +2689,7 @@ export default class InkwellSyncPlugin extends Plugin {
     this.updateStatusBar()
     this.scheduleViewRefresh(false)
     for (let idx = 0; idx < untracked.length; idx++) {
+      if (this.disposed) throw new Error('Inkwell 上传已停止（插件已卸载）')
       const f: any = untracked[idx]
       this.setProgress({ phase: '上传本地笔记', done: idx, total: untracked.length, detail: `第 ${idx + 1}/${untracked.length} 篇 · ${f.basename || f.path}` })
       // Re-check live state: a concurrent/adopted mapping must never trigger another create.
@@ -2467,6 +2832,22 @@ class InkwellSettingTab extends PluginSettingTab {
     const statusEl = heroText.createEl('div', { cls: 'inkwell-status-line', text: statusText })
     this.plugin.setSettingsStatusEl(statusEl)
 
+    const compat = this.plugin.compatibilityInfo()
+    new Setting(containerEl)
+      .setName(`版本与兼容性 · 插件 v${PLUGIN_VERSION}`)
+      .setDesc(compat.message)
+      .addButton((b: any) =>
+        b.setButtonText('检查兼容性').onClick(async () => {
+          b.setDisabled?.(true)
+          try {
+            const info = await this.plugin.checkCompatibility(true)
+            new Notice(info.message)
+          } finally {
+            this.display()
+          }
+        }),
+      )
+
     new Setting(containerEl)
       .setName('同步操作')
       .setDesc('立即同步、上传本地独有笔记，或打开侧栏同步面板查看进度与历史')
@@ -2504,7 +2885,9 @@ class InkwellSettingTab extends PluginSettingTab {
           .setPlaceholder('https://inkwell.ydxu.workers.dev')
           .setValue(this.plugin.data.settings.serverUrl)
           .onChange(async (v: string) => {
-            this.plugin.data.settings.serverUrl = v.trim().replace(/\/+$/, '')
+            const next = v.trim().replace(/\/+$/, '')
+            if (next !== this.plugin.data.settings.serverUrl) this.plugin.onServerChanged()
+            this.plugin.data.settings.serverUrl = next
             await this.plugin.saveSettings()
           }),
       )
@@ -2539,7 +2922,7 @@ class InkwellSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('自动同步')
-      .setDesc('Obsidian 打开期间定时拉取远端变更；本地保存后也会 1.5 秒防抖推送')
+      .setDesc('Obsidian 打开期间自动拉取远端变更；本地保存后 1.5 秒防抖推送')
       .addToggle((t: any) =>
         t.setValue(!!this.plugin.data.settings.autoSync).onChange(async (v: boolean) => {
           this.plugin.data.settings.autoSync = v
@@ -2548,8 +2931,8 @@ class InkwellSettingTab extends PluginSettingTab {
       )
 
     new Setting(containerEl)
-      .setName('同步间隔（秒）')
-      .setDesc('最小 15 秒；空闲轮询几乎不消耗 Inkwell 配额')
+      .setName('基础同步间隔（秒）')
+      .setDesc('最小 15 秒。开启自适应同步时，连续无变更、失败、切换到后台或断网会自动延长或暂停轮询')
       .addText((t: any) => {
         t.inputEl.type = 'number'
         t
@@ -2560,6 +2943,16 @@ class InkwellSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings()
           })
       })
+
+    new Setting(containerEl)
+      .setName('自适应同步')
+      .setDesc('开启时：连续空闲自动拉长到最多 5 分钟；编辑、回到前台或恢复网络后恢复及时同步；失败自动退避。关闭后始终按基础间隔轮询')
+      .addToggle((t: any) =>
+        t.setValue(this.plugin.data.settings.adaptiveSync !== false).onChange(async (v: boolean) => {
+          this.plugin.data.settings.adaptiveSync = v
+          await this.plugin.saveSettings()
+        }),
+      )
 
     new Setting(containerEl)
       .setName('同步本地附件')
@@ -2627,7 +3020,8 @@ class InkwellSettingTab extends PluginSettingTab {
     info.setText(
       '关联规则：每篇已关联笔记的 frontmatter 会写入稳定 `inkwell_id`（Obsidian 移动文件/文件夹、改名都会保留），变更校验使用 SHA-256 内容指纹。启动/手动同步时会对账：按 inkwell_id 找回离线移动/改名的文件并同步新路径，不产生副本；没有 ID 的旧文件按「文件夹/标题.md」兜底，并用唯一 SHA-256 指纹尝试找回。' +
         '首次接入已有 vault 时，同路径未关联文件会直接关联并补写 ID，以本地内容为基线、不覆盖、不批量回写；本地独有笔记用「上传本地未同步笔记到 Inkwell」。' +
-        '同一 vault 不要同时启用两套同步工具。冲突优先自动合并；无法合并会生成「冲突副本」并保留 Inkwell 版本，绝不丢数据。',
+        '同一 vault 不要同时启用两套同步工具。冲突优先自动合并；无法合并会生成「冲突副本」并保留 Inkwell 版本，绝不丢数据。' +
+        '自适应同步：空闲时自动延长轮询至最多 5 分钟，默认模式下不拉取附件目录、版本历史仅当前笔记版本变化后刷新。',
     )
   }
 

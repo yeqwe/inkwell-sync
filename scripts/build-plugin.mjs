@@ -29,6 +29,21 @@ const result = await build({
 const bytes = readFileSync(resolve(PLUGIN_DIR, 'main.js'))
 console.log(`[plugin] obsidian-plugin/main.js = ${(bytes.byteLength / 1024).toFixed(1)} KB`)
 
+// Version metadata must agree across manifest.json, versions.json and shared/sync-protocol.ts.
+const manifest = JSON.parse(readFileSync(resolve(PLUGIN_DIR, 'manifest.json'), 'utf8'))
+const versions = JSON.parse(readFileSync(resolve(PLUGIN_DIR, 'versions.json'), 'utf8'))
+const protocolSrc = readFileSync(resolve(ROOT, 'shared', 'sync-protocol.ts'), 'utf8')
+const protoVersion = (protocolSrc.match(/export const PLUGIN_VERSION = '([^']+)'/) || [])[1]
+if (!manifest.version || manifest.version !== protoVersion) {
+  console.error(`[plugin] version mismatch: manifest.json=${manifest.version} shared/sync-protocol.ts=${protoVersion}`)
+  process.exit(1)
+}
+if (!versions[manifest.version] || versions[manifest.version] !== manifest.minAppVersion) {
+  console.error(`[plugin] versions.json must map ${manifest.version} to minAppVersion ${manifest.minAppVersion}`)
+  process.exit(1)
+}
+console.log(`[plugin] version ${manifest.version} (min Obsidian ${manifest.minAppVersion})`)
+
 // Sanity check: bundle must not include Node builtins or unresolved 'obsidian'.
 const out = readFileSync(resolve(PLUGIN_DIR, 'main.js'), 'utf8')
 if (/require\(["'](fs|path|node:|child_process|electron)["']\)/.test(out)) {

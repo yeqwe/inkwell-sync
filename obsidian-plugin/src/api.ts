@@ -1,7 +1,8 @@
 /* Lightweight /api/v1 client for Obsidian (uses injected requester; no Node APIs). */
 import type { TaskDetail, TaskGroup, TaskItem, TaskList, TaskTag } from '../../shared/task-types'
 import type { VersionDiffSummary, VersionTimeline } from '../../shared/types'
-export type { VersionDiffSummary, VersionTimeline }
+import type { SyncCapabilities } from '../../shared/sync-protocol'
+export type { VersionDiffSummary, VersionTimeline, SyncCapabilities }
 
 export interface RawResponse {
   status: number
@@ -155,6 +156,12 @@ export class InkwellClient {
     return r.data
   }
 
+  async getSyncCapabilities(clientVersion: string, protocol: number) {
+    const q = new URLSearchParams({ clientVersion: String(clientVersion), clientProtocol: String(protocol) })
+    const r = await this.call('GET', `/sync/capabilities?${q.toString()}`)
+    return r.data as SyncCapabilities
+  }
+
   async syncChanges(params: { since: number; cursor?: string; limit?: number; includeBody?: boolean }) {
     const q = new URLSearchParams()
     q.set('since', String(params.since || 0))
@@ -248,11 +255,20 @@ export class InkwellClient {
     return r.data.note as RemoteNotePayload
   }
 
-  async listMedia(limit = 200, offset = 0) {
-    const r = await this.call('GET', `/media?limit=${limit}&offset=${offset}`)
+  async listMedia(limit = 200, cursorOrOffset: number | { offset?: number; cursor?: string } = 0) {
+    const q = new URLSearchParams({ limit: String(limit) })
+    if (typeof cursorOrOffset === 'number') {
+      if (cursorOrOffset) q.set('offset', String(cursorOrOffset))
+    } else if (cursorOrOffset && cursorOrOffset.cursor) {
+      q.set('cursor', cursorOrOffset.cursor)
+    } else if (cursorOrOffset && cursorOrOffset.offset) {
+      q.set('offset', String(cursorOrOffset.offset))
+    }
+    const r = await this.call('GET', `/media?${q.toString()}`)
     return r.data as {
       items: { id: string; key: string; provider: string; url: string; filename: string; mime: string; size: number; hash: string; createdAt: number }[]
-      total: number
+      hasMore: boolean
+      nextCursor: string | null
     }
   }
 

@@ -80,7 +80,10 @@ export class InkwellTasksView extends ItemView {
     this.build()
     await this.refresh(true)
     this.timer = window.setInterval(() => {
-      if (!this.loading) void this.refresh(true)
+      if (this.loading) return
+      // Skip polling while Obsidian is hidden/backgrounded; refresh() runs on open and manual refresh.
+      if (typeof document !== 'undefined' && (document as any).visibilityState === 'hidden') return
+      void this.refresh(true)
     }, 30000)
   }
 

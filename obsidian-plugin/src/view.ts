@@ -186,7 +186,7 @@ export class InkwellSyncView extends ItemView {
     btnSync.onclick = () => void this.runSyncFromView()
     btnUpload.onclick = () => void this.runUploadFromView()
     btnTasks.onclick = () => void this.plugin.activateTasksView()
-    verRefresh.onclick = () => void this.refreshVersions()
+    verRefresh.onclick = () => void this.refreshVersions(true)
     verNamed.onclick = () => {
       if (!this.plugin.getActiveNoteId()) {
         new Notice('当前没有打开可识别的 Inkwell 笔记')
@@ -255,7 +255,7 @@ export class InkwellSyncView extends ItemView {
       e.title.textContent = 'Inkwell 已同步'
       if (e.pillText) e.pillText.textContent = '已连接'
       e.statusLine.style.color = 'var(--text-muted)'
-      e.statusLine.textContent = `上次同步：${fmtTime(state.lastSyncAt)}${settings.autoSync ? ` · 自动每 ${Math.max(15, Number(settings.intervalSec) || 60)} 秒` : ' · 自动同步已关闭'}`
+      e.statusLine.textContent = `上次同步：${fmtTime(state.lastSyncAt)}${settings.autoSync ? (settings.adaptiveSync !== false ? ' · 自适应轮询' : ` · 自动每 ${Math.max(15, Number(settings.intervalSec) || 60)} 秒`) : ' · 自动同步已关闭'}`
     } else if (!configured) {
       setCardState('is-idle')
       e.dot.className = 'inkwell-dot is-idle'
@@ -284,7 +284,10 @@ export class InkwellSyncView extends ItemView {
       e.metaNote.textContent = [
         `设备 ${settings.deviceName || 'Obsidian'} · 服务器 ${host}`,
         '校验：frontmatter 写入稳定 inkwell_id + SHA-256 内容指纹；离线移动/改名后连网按 ID 自动找回，不产生副本。',
-      ].join('\n')
+        typeof this.plugin.compatibilityInfo === 'function' ? this.plugin.compatibilityInfo().message : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
     }
 
     // progress bar
@@ -405,12 +408,12 @@ export class InkwellSyncView extends ItemView {
     return ''
   }
 
-  async refreshVersions() {
+  async refreshVersions(force = false) {
     const e = this.els
     if (!e || !e.verBox) return
     const seq = ++this.versionSeq
     const box = e.verBox
-    box.empty()
+    const wasRendered = !!box.children.length
 
     const file = this.plugin.getCurrentNoteFile()
     const id = file ? this.plugin.noteIdByPath(file.path) : null
@@ -418,19 +421,26 @@ export class InkwellSyncView extends ItemView {
     e.verNamed.disabled = !id
 
     if (!file) {
+      box.empty()
       box.append(el('div', 'inkwell-empty', '在正文区打开一篇已同步笔记，这里会显示它的 Inkwell 版本历史；也可以在文件列表右键选择「查看 Inkwell 版本历史」。'))
       return
     }
     if (!id) {
+      box.empty()
       box.append(el('div', 'inkwell-empty', `《${file.basename}》尚未同步到 Inkwell（未关联任何笔记）。`))
       return
     }
 
-    box.append(el('div', 'inkwell-empty inkwell-empty-loading', '读取版本历史…'))
+    // Keep the existing timeline on screen during background/sync refreshes; only show the
+    // loading placeholder on first load, forced refresh, or when switching notes.
+    if (!wasRendered || force) {
+      box.empty()
+      box.append(el('div', 'inkwell-empty inkwell-empty-loading', '读取版本历史…'))
+    }
 
     let timeline: { versions: VersionInfo[]; diffs: any[]; total: number; currentVersion: number }
     try {
-      timeline = await this.plugin.getClient().getVersionTimeline(id, 12)
+      timeline = await this.plugin.getVersionTimelineCached(id, 12, !!force)
     } catch (err) {
       if (seq !== this.versionSeq) return
       box.empty()
@@ -460,7 +470,7 @@ export class InkwellSyncView extends ItemView {
         try {
           await this.plugin.getClient().pinVersion(id, v.version, !v.pinned)
           new Notice(v.pinned ? `已取消置顶 v${v.version}` : `已置顶 v${v.version}`)
-          await this.refreshVersions()
+          await this.refreshVersions(true)
         } catch (err) {
           new Notice(`操作失败：${err instanceof Error ? err.message : String(err)}`)
           b.disabled = false

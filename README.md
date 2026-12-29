@@ -1,16 +1,19 @@
 # Inkwell Sync for Obsidian
 
 把 Obsidian Vault 与自建 Inkwell（[inkwell.ydxu.workers.dev](https://inkwell.ydxu.workers.dev)）双向同步的社区插件。
-插件 ID：`inkwell-sync`，版本 `0.1.0`，最低 Obsidian `1.5.0`。
+插件 ID：`inkwell-sync`，版本 `0.2.0`，最低 Obsidian `1.5.0`。
 
 ## 功能
 
+- **自适应同步**：默认按基础间隔轮询（最小 15 秒）；连续无变更自动退避到 2 分钟、最多 5 分钟；应用进入后台或断网时暂停轮询，回到前台或恢复网络后立即补同步；连续失败自动指数退避
+- **能力协商，尽量减少插件更新**：同步前读取服务端 `/api/v1/sync/capabilities`（缓存 12 小时）并按协议范围/功能开关自动适配；服务端新增兼容功能无需升级插件，只有协议不兼容或低于服务端最低版本时才暂停同步并提示更新
 - **增量同步**：按远程变更游标拉取 + 本地保存 1.5 秒防抖推送；支持离线改名/移动恢复（`inkwell_id` frontmatter 标识 + 内容指纹基线）
 - **三路冲突合并**：基于 Inkwell 版本历史做 3-way merge，无法自动合并时生成带设备名的冲突副本
-- **版本历史**：查看当前笔记的远程版本时间线，另存命名版本
-- **附件自动上传**：推送前扫描笔记引用的本地附件，按 Inkwell 图床设置上传（GitHub / Telegram / 本地 R2），远程媒体以完整 `https://` URL 保留在笔记中
+- **版本历史**：查看当前笔记的远程版本时间线，另存命名版本；侧栏时间线按当前笔记版本缓存，仅版本变化或手动刷新时重新读取
+- **附件自动上传**：推送前扫描笔记引用的本地附件，按 Inkwell 图床设置上传（GitHub / Telegram / 本地 R2），远程媒体以完整 `https://` URL 保留在笔记中；默认远程完整链接模式不再每轮读取附件目录
 - **任务面板**：远程 Inkwell 任务（CRUD / 完成 / 艾宾浩斯复习 / 回收站）
 - **同步面板**：状态、最近变更、待处理冲突、手动同步按钮
+- **可靠的待办队列**：待推送笔记、待删除队列持久化到插件数据，重载后继续；远端单条变更处理失败不会推进同步游标
 - 删除走回收站，服务端墓碑删除本地文件前有防误删保护
 
 ## 安装
@@ -20,6 +23,8 @@
 1. 安装社区插件 [BRAT](https://github.com/TfTHacker/obsidian42-brat)
 2. 打开 BRAT：`Add Beta plugin` → 输入 `yeqwe/inkwell-sync`
 3. 在社区插件列表启用 **Inkwell Sync**
+
+> 从 `0.1.0` 升级：在 BRAT 中更新到 `0.2.0`（或手动覆盖文件）并重启 Obsidian 一次。升级后服务端的兼容调整无需再跟随升级插件。
 
 ### 手动安装
 
@@ -42,12 +47,15 @@
 | 服务器地址 | Inkwell 站点地址，如 `https://inkwell.ydxu.workers.dev` |
 | 访问令牌 | 上面生成的 `ink_pat_` 令牌 |
 | 设备名称 | 用于命名冲突副本（如 Desktop / iPhone） |
-| 自动同步 | 打开期间定时拉取；本地保存后防抖推送 |
-| 同步间隔（秒） | 最小 15 秒 |
+| 自动同步 | 打开期间自动拉取；本地保存后 1.5 秒防抖推送 |
+| 基础同步间隔（秒） | 最小 15 秒；开启自适应同步时会按空闲/失败/前后台自动延长或暂停 |
+| 自适应同步 | 默认开启；关闭后始终按基础间隔轮询 |
 | 同步本地附件 | 推送前自动上传本地图片/附件 |
 | 附件上传范围 | 全部 / 仅图片 |
 | 附件大小上限 | 超过则跳过并提示 |
 | 附件保留远程完整链接 | 远程媒体不下载到 `assets/`，保留完整 `https://` URL |
+
+设置页顶部显示 **版本与兼容性**（当前插件版本、服务端协议/能力、可选更新或必须更新提示），可手动点击「检查兼容性」。
 
 首次接入已有 Vault 时按路径 adopt 本地文件为基线（不覆盖远端内容），元数据先拉、正文按需获取。
 
@@ -64,18 +72,18 @@
 
 ```bash
 npm install
-npm run build   # 输出 obsidian-plugin/main.js
+npm run build   # 校验版本元数据并输出 obsidian-plugin/main.js
 ```
 
 目录结构：
 
 ```
 obsidian-plugin/
-  src/          # 插件源码（esbuild 打包入口 src/main.ts）
+  src/          # 插件源码（esbuild 打包入口 src/main.ts；sync-policy.ts 为自适应调度策略）
   main.js       # 构建产物（已提交，便于直接安装/发布）
   manifest.json
   versions.json
-shared/         # 与 Inkwell 共享的纯函数/类型（frontmatter、files、task-types、types）
+shared/         # 与 Inkwell 共享的纯函数/类型（frontmatter、files、task-types、types、sync-protocol）
 scripts/
   build-plugin.mjs
 ```
@@ -86,3 +94,4 @@ scripts/
 
 - 本插件依赖自建 Inkwell 服务端，不是通用同步工具；默认服务器地址只是示例。
 - 发布包为无外部运行依赖的单个 `main.js`；第三方编译期依赖仅 `yaml`、`diff`。
+- 服务端需提供 `/api/v1/sync/capabilities` 以启用能力协商；旧版服务端（404）自动按兼容模式同步。
